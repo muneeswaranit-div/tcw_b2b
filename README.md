@@ -14,6 +14,8 @@ A complete, role-isolated B2B wholesale e-commerce and order processing system b
 
 Application data is synchronized to the MySQL tables in [`database/mysql-schema.sql`](./database/mysql-schema.sql), in the same transaction as the `tcw_application_state` snapshot used by the current client API. Application changes are not written to JSON files or browser local storage. Existing `database/cycleworld_db.json` files are only used by the one-time import command and are not served over HTTP. After verifying the import, remove the legacy JSON and preloaded snapshot from the deployed project.
 
+Concurrent browser saves are serialized and merged against the latest stored state. Existing customers, employees, orders, order items, and notifications are retained when a stale browser submits its snapshot; customer and employee removals are honored only when accompanied by the corresponding audited delete action.
+
 ## Deploy on Hostinger hPanel (Linux Node.js)
 
 1. In hPanel, create a **Node.js Web App** and select Node.js 18 or newer.

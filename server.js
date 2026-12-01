@@ -127,10 +127,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Invalid relational database payload.' });
         return;
       }
-      await saveState(pool, parsed);
+      const savedState = await saveState(pool, parsed);
       sendJson(res, 200, {
         saved: true,
-        updatedAt: parsed.meta.updatedAt
+        updatedAt: savedState.meta.updatedAt,
+        state: savedState
       });
     } catch (err) {
       if (err.statusCode === 413) {

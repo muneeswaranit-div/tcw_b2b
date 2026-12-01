@@ -3,6 +3,7 @@ const path = require('path');
 const mysql = require('mysql2/promise');
 
 const STATE_TABLE = 'tcw_application_state';
+const STATE_SAVE_LOCK = 'tcw_application_state_save';
 
 const TABLES = {
   roles: ['id', 'code', 'name', 'description', 'permissions_json', 'created_at'],
@@ -302,23 +303,261 @@ async function replaceNormalizedData(connection, state) {
   }
 }
 
+function rowsForMerge(state, key) {
+  return state && Array.isArray(state[key]) ? state[key] : [];
+}
+
+function timestampForMerge(row) {
+  const timestamp = Date.parse(row.updatedAt || row.createdAt || '');
+  return Number.isNaN(timestamp) ? 0 : timestamp;
+}
+
+function mergeRecords(currentRows, incomingRows, deletedIds, preferNewest) {
+  const merged = new Map();
+  currentRows.forEach((row) => {
+    if (row && row.id && !deletedIds.has(row.id)) merged.set(row.id, row);
+  });
+  incomingRows.forEach((row) => {
+    if (!row || !row.id || deletedIds.has(row.id)) return;
+    const current = merged.get(row.id);
+    if (
+      !current ||
+      (preferNewest && timestampForMerge(row) >= timestampForMerge(current))
+    ) {
+      merged.set(row.id, row);
+    }
+  });
+  return Array.from(merged.values());
+}
+
+function mergeAuditLogs(currentRows, incomingRows) {
+  const merged = new Map();
+  currentRows.concat(incomingRows).forEach((row) => {
+    if (row && row.id) merged.set(row.id, row);
+  });
+  return Array.from(merged.values())
+    .sort((a, b) => timestampForMerge(b) - timestampForMerge(a))
+    .slice(0, 100);
+}
+
+function deletedEntityIds(logs, actionType, entityType) {
+  return new Set(
+    logs
+      .filter(
+        (log) =>
+          log &&
+          log.actionType === actionType &&
+          log.entityType === entityType &&
+          log.newValue === 'DELETED'
+      )
+      .map((log) => log.entityId)
+      .filter(Boolean)
+  );
+}
+
+function tombstoneIds(state, collection) {
+  const records = state && state.deletedRecords;
+  const ids = records && records[collection];
+  return Array.isArray(ids) ? ids : [];
+}
+
+function mergedTombstones(currentState, incomingState, auditLogs) {
+  const customers = new Set([
+    ...tombstoneIds(currentState, 'customers'),
+    ...tombstoneIds(incomingState, 'customers')
+  ]);
+  const employees = new Set([
+    ...tombstoneIds(currentState, 'employees'),
+    ...tombstoneIds(incomingState, 'employees')
+  ]);
+  const users = new Set([
+    ...tombstoneIds(currentState, 'users'),
+    ...tombstoneIds(incomingState, 'users')
+  ]);
+
+  deletedEntityIds(auditLogs, 'DELETE_CUSTOMER', 'CUSTOMER').forEach((id) => customers.add(id));
+  deletedEntityIds(auditLogs, 'DELETE_EMPLOYEE', 'EMPLOYEE').forEach((id) => employees.add(id));
+
+  [currentState, incomingState].forEach((state) => {
+    rowsForMerge(state, 'customers').forEach((row) => {
+      if (row && customers.has(row.id) && row.userId) users.add(row.userId);
+    });
+    rowsForMerge(state, 'employees').forEach((row) => {
+      if (row && employees.has(row.id) && row.userId) users.add(row.userId);
+    });
+  });
+
+  return {
+    customers: Array.from(customers),
+    employees: Array.from(employees),
+    users: Array.from(users)
+  };
+}
+
+function mergeNotifications(currentRows, incomingRows) {
+  const merged = mergeRecords(currentRows, incomingRows, new Set(), false);
+  const currentById = new Map(currentRows.map((row) => [row.id, row]));
+  const incomingById = new Map(incomingRows.map((row) => [row.id, row]));
+  return merged.map((notification) => {
+    const current = currentById.get(notification.id);
+    const incoming = incomingById.get(notification.id);
+    return current && incoming
+      ? { ...current, ...incoming, isRead: Boolean(current.isRead || incoming.isRead) }
+      : notification;
+  });
+}
+
+function mergeOrders(currentRows, incomingRows, lastOrderSeq) {
+  const existingIds = new Set(currentRows.map((row) => row.id));
+  const orders = mergeRecords(currentRows, incomingRows, new Set(), true);
+  const orderNumbers = new Set();
+  const renumbered = new Map();
+  let sequence = lastOrderSeq;
+
+  orders.forEach((order) => {
+    const match = /^CW-(\d+)$/.exec(order.orderNumber || '');
+    if (match) sequence = Math.max(sequence, Number(match[1]));
+    if (!order.orderNumber || !orderNumbers.has(order.orderNumber)) {
+      if (order.orderNumber) orderNumbers.add(order.orderNumber);
+      return;
+    }
+
+    if (existingIds.has(order.id)) return;
+    const previousNumber = order.orderNumber;
+    do {
+      sequence += 1;
+      order.orderNumber = `CW-${String(sequence).padStart(6, '0')}`;
+    } while (orderNumbers.has(order.orderNumber));
+    orderNumbers.add(order.orderNumber);
+    renumbered.set(order.id, { previousNumber, orderNumber: order.orderNumber });
+  });
+
+  return { orders, lastOrderSeq: sequence, renumbered };
+}
+
+function mergeState(currentState, incomingState) {
+  if (!currentState) return incomingState;
+
+  const auditLogs = mergeAuditLogs(
+    rowsForMerge(currentState, 'audit_logs'),
+    rowsForMerge(incomingState, 'audit_logs')
+  );
+  const deletedRecords = mergedTombstones(currentState, incomingState, auditLogs);
+  const lastOrderSeq = Math.max(
+    Number(currentState.meta && currentState.meta.lastOrderSeq) || 0,
+    Number(incomingState.meta && incomingState.meta.lastOrderSeq) || 0
+  );
+  const mergedOrders = mergeOrders(
+    rowsForMerge(currentState, 'orders'),
+    rowsForMerge(incomingState, 'orders'),
+    lastOrderSeq
+  );
+  const notifications = mergeNotifications(
+    rowsForMerge(currentState, 'notifications'),
+    rowsForMerge(incomingState, 'notifications')
+  ).map((notification) => {
+    const renumbered = mergedOrders.renumbered.get(notification.orderId);
+    return renumbered
+      ? {
+          ...notification,
+          orderNumber: renumbered.orderNumber,
+          title: notification.title.replace(renumbered.previousNumber, renumbered.orderNumber),
+          message: notification.message.replace(renumbered.previousNumber, renumbered.orderNumber)
+        }
+      : notification;
+  });
+  const merged = {
+    ...incomingState,
+    meta: {
+      ...incomingState.meta,
+      lastOrderSeq: mergedOrders.lastOrderSeq
+    },
+    customers: mergeRecords(
+      rowsForMerge(currentState, 'customers'),
+      rowsForMerge(incomingState, 'customers'),
+      new Set(deletedRecords.customers),
+      true
+    ),
+    employees: mergeRecords(
+      rowsForMerge(currentState, 'employees'),
+      rowsForMerge(incomingState, 'employees'),
+      new Set(deletedRecords.employees),
+      true
+    ),
+    users: mergeRecords(
+      rowsForMerge(currentState, 'users'),
+      rowsForMerge(incomingState, 'users'),
+      new Set(deletedRecords.users),
+      true
+    ),
+    orders: mergedOrders.orders,
+    order_items: mergeRecords(
+      rowsForMerge(currentState, 'order_items'),
+      rowsForMerge(incomingState, 'order_items'),
+      new Set(),
+      false
+    ),
+    notifications,
+    audit_logs: auditLogs,
+    deletedRecords
+  };
+
+  const currentUpdatedAt = Date.parse(currentState.meta && currentState.meta.updatedAt || '');
+  const incomingUpdatedAt = Date.parse(incomingState.meta && incomingState.meta.updatedAt || '');
+  if (!Number.isNaN(currentUpdatedAt) && currentUpdatedAt > incomingUpdatedAt) {
+    merged.meta.updatedAt = currentState.meta.updatedAt;
+  }
+  return merged;
+}
+
 async function saveState(pool, state) {
   const connection = await pool.getConnection();
+  let lockAcquired = false;
+  let transactionStarted = false;
   try {
+    const [lockRows] = await connection.execute(
+      'SELECT GET_LOCK(?, 10) AS acquired',
+      [STATE_SAVE_LOCK]
+    );
+    if (!lockRows.length || Number(lockRows[0].acquired) !== 1) {
+      throw new Error('Timed out waiting to save application data.');
+    }
+    lockAcquired = true;
     await connection.beginTransaction();
-    await replaceNormalizedData(connection, state);
+    transactionStarted = true;
+    const [stateRows] = await connection.execute(
+      `SELECT state_json FROM \`${STATE_TABLE}\` WHERE state_id = 1 FOR UPDATE`
+    );
+    let currentState = null;
+    if (stateRows.length) {
+      try {
+        currentState = JSON.parse(stateRows[0].state_json);
+      } catch (err) {
+        throw new Error(`Stored MySQL application state is invalid JSON: ${err.message}`);
+      }
+    }
+    const mergedState = mergeState(currentState, state);
+    await replaceNormalizedData(connection, mergedState);
     await connection.execute(
       `INSERT INTO \`${STATE_TABLE}\` (state_id, state_json)
        VALUES (1, ?)
        ON DUPLICATE KEY UPDATE state_json = VALUES(state_json)`,
-      [JSON.stringify(state)]
+      [JSON.stringify(mergedState)]
     );
     await connection.commit();
+    transactionStarted = false;
+    return mergedState;
   } catch (err) {
-    await connection.rollback();
+    if (transactionStarted) await connection.rollback();
     throw err;
   } finally {
-    connection.release();
+    try {
+      if (lockAcquired) {
+        await connection.execute('SELECT RELEASE_LOCK(?)', [STATE_SAVE_LOCK]);
+      }
+    } finally {
+      connection.release();
+    }
   }
 }
 
@@ -427,5 +666,6 @@ module.exports = {
   ensureSchema,
   loadState,
   saveState,
+  mergeState,
   importLegacyFile
 };

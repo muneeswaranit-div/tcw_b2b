@@ -487,6 +487,11 @@
       } catch (_err) {}
       throw new Error(message);
     }
+    const response = JSON.parse(xhr.responseText);
+    if (!response.saved || !response.state || !response.state.meta) {
+      throw new Error('MySQL database save returned an invalid application state.');
+    }
+    return response.state;
   }
 
   function loadDatabase() {
@@ -512,7 +517,7 @@
     dbState.meta.updatedAt = new Date().toISOString();
     const serialized = JSON.stringify(dbState);
 
-    syncToServerSafe(serialized);
+    dbState = normalizeDatabaseImages(syncToServerSafe(serialized));
 
     if (broadcast && syncChannel) {
       try {
