@@ -3494,7 +3494,7 @@
 
       dbState.meta.lastOrderSeq = (dbState.meta.lastOrderSeq || 100) + 1;
       const orderNumber = 'CW-' + String(dbState.meta.lastOrderSeq).padStart(6, '0');
-      const orderId = 'ord-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5);
+      const orderId = 'ord-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
 
       const fullBillingAddress = [
         customer.address,
@@ -3530,7 +3530,7 @@
 
       validatedLines.forEach((line, idx) => {
         dbState.order_items.push({
-          id: `oi-${Date.now()}-${idx}`,
+          id: `${orderId}-item-${idx + 1}`,
           orderId,
           ...line
         });
@@ -3551,7 +3551,7 @@
       });
 
       const newNotif = {
-        id: 'notif-' + Date.now(),
+        id: 'notif-' + orderId,
         recipientRole: 'SUPER_ADMIN',
         type: 'NEW_ORDER',
         title: `New Order Received — ${orderNumber}`,

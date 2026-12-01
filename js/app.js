@@ -237,6 +237,32 @@
     return clean.slice(0, Math.max(1, maxChars - 2)) + '..';
   }
 
+  function wrapPdfText(str, maxChars) {
+    const words = String(str ?? '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+    if (words.length === 0) return [''];
+    const lines = [];
+    let line = '';
+    words.forEach((word) => {
+      while (word.length > maxChars) {
+        if (line) {
+          lines.push(line);
+          line = '';
+        }
+        lines.push(word.slice(0, maxChars));
+        word = word.slice(maxChars);
+      }
+      if (!word) return;
+      if (line && `${line} ${word}`.length > maxChars) {
+        lines.push(line);
+        line = word;
+      } else {
+        line = line ? `${line} ${word}` : word;
+      }
+    });
+    if (line) lines.push(line);
+    return lines;
+  }
+
   function loadPdfProductImage(imageUrl) {
     if (!imageUrl) return Promise.resolve(null);
     return new Promise((resolve, reject) => {
@@ -289,24 +315,46 @@
     const cs = ord.companySettings || API.getPublicCompanyBranding();
     const pageWidth = 841.89; // Landscape A4 width in pt
     const pageHeight = 595.28; // Landscape A4 height in pt
-    const margin = 28;
+    const margin = 18;
     const contentWidth = pageWidth - margin * 2;
 
     const items = Array.isArray(ord.items) ? ord.items : [];
     const pdfImages = await Promise.all(items.map((item) => loadPdfProductImage(item.imageUrl)));
-    const rowsPerPageFirst = 12;
-    const rowsPerPageNext = 18;
+    const rowsPerPage = 5;
+    const itemLayouts = items.map((item) => {
+      const nameLines = wrapPdfText(item.productName || '-', 57);
+      const skuLines = wrapPdfText(`SKU: ${item.skuCode || '-'}`, 57);
+      return {
+        item,
+        rowHeight: Math.max(68, nameLines.length * 7.2 + skuLines.length * 6.5 + 9),
+        nameLines,
+        skuLines
+      };
+    });
+    const pages = [];
+    let nextItemIndex = 0;
+    while (nextItemIndex < itemLayouts.length || pages.length === 0) {
+      const isFirstPage = pages.length === 0;
+      const rowBudget = isFirstPage ? 349 : 403;
+      const pageItems = [];
+      let usedHeight = 0;
+      while (nextItemIndex < itemLayouts.length && pageItems.length < rowsPerPage) {
+        const layout = itemLayouts[nextItemIndex];
+        if (pageItems.length > 0 && usedHeight + layout.rowHeight > rowBudget) break;
+        pageItems.push(layout);
+        usedHeight += layout.rowHeight;
+        nextItemIndex++;
+      }
+      pages.push({ startIndex: nextItemIndex - pageItems.length, items: pageItems });
+      if (itemLayouts.length === 0) break;
+    }
 
     const pagesStreams = [];
-    let itemIdx = 0;
-    let pageNum = 1;
-
-    while (itemIdx < items.length || pageNum === 1) {
+    pages.forEach((page, pageIndex) => {
+      const pageNum = pageIndex + 1;
       const isFirstPage = pageNum === 1;
-      const maxRows = isFirstPage ? rowsPerPageFirst : rowsPerPageNext;
-      const pageItems = items.slice(itemIdx, itemIdx + maxRows);
-      itemIdx += pageItems.length;
-      const isLastPage = itemIdx >= items.length;
+      const pageItems = page.items;
+      const isLastPage = pageNum === pages.length;
 
       const cmds = [];
       let y = pageHeight - margin;
@@ -335,53 +383,49 @@
       cmds.push('1 1 1 rg');
       cmds.push(`BT /F1 8.5 Tf ${pageWidth - margin - 235} ${y - 46} Td (${pdfEscapeText('Date: ' + formatDateTime(ord.createdAt) + '  |  Status: ' + ord.status)}) Tj ET`);
 
-      y -= 66;
+      y -= 60;
 
       if (isFirstPage) {
         // Customer / Store Info Box & Order Info Box
         cmds.push('0.95 0.98 0.96 rg');
         cmds.push('0.78 0.88 0.81 RG 0.8 w');
-        cmds.push(`${margin} ${y - 54} ${contentWidth} 54 re B`);
+        cmds.push(`${margin} ${y - 48} ${contentWidth} 48 re B`);
 
         cmds.push('0.086 0.40 0.20 rg');
-        cmds.push(`BT /F2 8.5 Tf ${margin + 10} ${y - 14} Td (CUSTOMER / STORE DETAILS) Tj ET`);
+        cmds.push(`BT /F2 8.5 Tf ${margin + 10} ${y - 12} Td (CUSTOMER / STORE DETAILS) Tj ET`);
         cmds.push('0.06 0.16 0.12 rg');
-        cmds.push(`BT /F2 10.5 Tf ${margin + 10} ${y - 27} Td (${pdfEscapeText('Store Name: ' + (ord.storeName || '-'))}) Tj ET`);
-        cmds.push(`BT /F1 8.5 Tf ${margin + 10} ${y - 39} Td (${pdfEscapeText('Customer ID: ' + (ord.customerCode || '-') + '   |   Customer GSTIN: ' + (ord.customerGst || 'N/A') + '   |   Phone: ' + (ord.customerPhone || '-'))}) Tj ET`);
-        cmds.push(`BT /F1 8.5 Tf ${margin + 10} ${y - 50} Td (${pdfEscapeText('Billing Address: ' + truncatePdfText(ord.billingAddress || '-', 95))}) Tj ET`);
+        cmds.push(`BT /F2 9.5 Tf ${margin + 10} ${y - 24} Td (${pdfEscapeText('Store Name: ' + (ord.storeName || '-'))}) Tj ET`);
+        cmds.push(`BT /F1 8 Tf ${margin + 10} ${y - 35} Td (${pdfEscapeText('Customer ID: ' + (ord.customerCode || '-') + '   |   GSTIN: ' + (ord.customerGst || 'N/A') + '   |   Phone: ' + (ord.customerPhone || '-'))}) Tj ET`);
+        cmds.push(`BT /F1 7.5 Tf ${margin + 10} ${y - 45} Td (${pdfEscapeText('Billing Address: ' + truncatePdfText(ord.billingAddress || '-', 95))}) Tj ET`);
 
         // Right side of customer box: Order Summary Meta
         const rightMetaX = pageWidth - margin - 240;
         cmds.push('0.086 0.40 0.20 rg');
-        cmds.push(`BT /F2 8.5 Tf ${rightMetaX} ${y - 14} Td (ORDER SUMMARY DETAILS) Tj ET`);
+        cmds.push(`BT /F2 8.5 Tf ${rightMetaX} ${y - 12} Td (ORDER SUMMARY DETAILS) Tj ET`);
         cmds.push('0.06 0.16 0.12 rg');
-        cmds.push(`BT /F1 8.5 Tf ${rightMetaX} ${y - 27} Td (${pdfEscapeText('Order Number: ' + ord.orderNumber)}) Tj ET`);
-        cmds.push(`BT /F1 8.5 Tf ${rightMetaX} ${y - 39} Td (${pdfEscapeText('Order Status: ' + ord.status + '   |   Items: ' + ord.itemCount + ' (' + ord.totalQuantity + ' units)')}) Tj ET`);
-        cmds.push(`BT /F2 9 Tf ${rightMetaX} ${y - 50} Td (${pdfEscapeText('Grand Total: ' + formatPdfCurrency(ord.totalAmount))}) Tj ET`);
+        cmds.push(`BT /F1 8 Tf ${rightMetaX} ${y - 24} Td (${pdfEscapeText('Order Number: ' + ord.orderNumber)}) Tj ET`);
+        cmds.push(`BT /F1 8 Tf ${rightMetaX} ${y - 35} Td (${pdfEscapeText('Status: ' + ord.status + '   |   Items: ' + ord.itemCount + ' (' + ord.totalQuantity + ' units)')}) Tj ET`);
+        cmds.push(`BT /F2 8.5 Tf ${rightMetaX} ${y - 45} Td (${pdfEscapeText('Grand Total: ' + formatPdfCurrency(ord.totalAmount))}) Tj ET`);
 
-        y -= 64;
+        y -= 54;
       }
 
-      // Table Columns Definition (Total width = 785.89pt)
+      // Table Columns Definition (Total width = 805.89pt)
       const cols = [
-        { label: '#', width: 20 },
-        { label: 'Image', width: 34 },
-        { label: 'Category', width: 57 },
-        { label: 'Sub-Category', width: 57 },
-        { label: 'Product Name', width: 92 },
-        { label: 'SKU Code', width: 58 },
-        { label: 'Model', width: 54 },
-        { label: 'Size', width: 40 },
-        { label: 'Color / Variant', width: 98 },
+        { label: '#', width: 22 },
+        { label: 'Image', width: 64 },
+        { label: 'Product Name / SKU', width: 212 },
+        { label: 'Category / Sub-category', width: 108 },
+        { label: 'Model / Size / Variant', width: 118 },
         { label: 'Qty', width: 32 },
-        { label: 'Unit Price', width: 58 },
-        { label: 'Total Amt', width: 62 },
-        { label: 'GST Tax', width: 58 },
-        { label: 'Grand Total', width: 65.89 }
+        { label: 'Unit Price', width: 55 },
+        { label: 'Subtotal', width: 65 },
+        { label: 'GST', width: 65 },
+        { label: 'Grand Total', width: 64.89 }
       ];
 
       // Table Header Row
-      const thHeight = 20;
+      const thHeight = 18;
       cmds.push('0.09 0.23 0.17 rg');
       cmds.push(`${margin} ${y - thHeight} ${contentWidth} ${thHeight} re f`);
       cmds.push('1 1 1 rg');
@@ -394,9 +438,10 @@
       y -= thHeight;
 
       // Table Body Rows
-      const rowHeight = 19;
-      pageItems.forEach((item, rIdx) => {
-        const globalIdx = (isFirstPage ? 0 : rowsPerPageFirst + (pageNum - 2) * rowsPerPageNext) + rIdx + 1;
+      pageItems.forEach((layout, rIdx) => {
+        const item = layout.item;
+        const globalIdx = page.startIndex + rIdx + 1;
+        const rowHeight = layout.rowHeight;
         const vCols = extractOrderItemVariantColumns(item);
 
         // Zebra stripe background
@@ -410,13 +455,9 @@
         const rowCells = [
           String(globalIdx),
           '',
-          truncatePdfText(item.categoryName || '-', 13),
-          truncatePdfText(item.subcategoryName || '-', 13),
-          truncatePdfText(item.productName || '-', 24),
-          truncatePdfText(item.skuCode || '-', 12),
-          truncatePdfText(vCols.model, 11),
-          truncatePdfText(vCols.size, 8),
-          truncatePdfText(vCols.colorVariant, 21),
+          '',
+          truncatePdfText(`${item.categoryName || '-'} / ${item.subcategoryName || '-'}`, 34),
+          truncatePdfText(`${vCols.model} / ${vCols.size} / ${vCols.colorVariant}`, 38),
           String(item.quantity),
           formatPdfCurrency(item.fpPrice),
           formatPdfCurrency(item.subtotal),
@@ -427,20 +468,32 @@
         cmds.push('0.07 0.14 0.10 rg');
         let rx = margin;
         rowCells.forEach((cellText, cIdx) => {
-          if (cIdx === 1) {
+          if (cIdx === 1 || cIdx === 2) {
             rx += cols[cIdx].width;
             return;
           }
-          const fontRef = cIdx === 5 || cIdx === 9 || cIdx === 13 ? '/F2' : '/F1';
-          const fontSize = cIdx === 12 ? '6.4' : '7.1';
+          const fontRef = cIdx === 5 || cIdx === 9 ? '/F2' : '/F1';
+          const fontSize = cIdx === 8 ? '6.2' : '6.8';
           cmds.push(`BT ${fontRef} ${fontSize} Tf ${rx + 3} ${y - 12.5} Td (${pdfEscapeText(cellText)}) Tj ET`);
           rx += cols[cIdx].width;
         });
 
+        const productX = margin + cols[0].width + cols[1].width + 4;
+        let productTextY = y - 10;
+        layout.nameLines.forEach((line) => {
+          cmds.push(`BT /F2 7.2 Tf ${productX} ${productTextY} Td (${pdfEscapeText(line)}) Tj ET`);
+          productTextY -= 7.2;
+        });
+        layout.skuLines.forEach((line) => {
+          cmds.push(`BT /F1 6.5 Tf ${productX} ${productTextY} Td (${pdfEscapeText(line)}) Tj ET`);
+          productTextY -= 6.5;
+        });
+
         const pdfImage = pdfImages[globalIdx - 1];
         if (pdfImage) {
+          const imageSize = 60;
           cmds.push('q');
-          cmds.push(`16 0 0 16 ${margin + cols[0].width + 9} ${y - rowHeight + 1.5} cm`);
+          cmds.push(`${imageSize} 0 0 ${imageSize} ${margin + cols[0].width + (cols[1].width - imageSize) / 2} ${y - rowHeight + (rowHeight - imageSize) / 2} cm`);
           cmds.push(`/Im${globalIdx - 1} Do`);
           cmds.push('Q');
         }
@@ -487,9 +540,7 @@
       }
 
       pagesStreams.push(cmds.join('\n'));
-      pageNum++;
-      if (pageNum > 30) break;
-    }
+    });
 
     // Assemble Valid PDF 1.4 Document
     const objects = [];
@@ -521,8 +572,8 @@
           asciiPdfBytes('\nendstream')
         ])
       );
-      const pageStartIndex = pageIndex === 0 ? 0 : rowsPerPageFirst + (pageIndex - 1) * rowsPerPageNext;
-      const pageEndIndex = Math.min(items.length, pageStartIndex + (pageIndex === 0 ? rowsPerPageFirst : rowsPerPageNext));
+      const pageStartIndex = pages[pageIndex].startIndex;
+      const pageEndIndex = pageStartIndex + pages[pageIndex].items.length;
       const pageXObjects = [];
       for (let imageIndex = pageStartIndex; imageIndex < pageEndIndex; imageIndex++) {
         if (pdfImageObjectIds[imageIndex]) {
@@ -567,29 +618,110 @@
   // Build Printer-Friendly HTML Document for Direct Printing
   function buildPrintableOrderHtml(ord) {
     const cs = ord.companySettings || API.getPublicCompanyBranding();
-    const rowsHtml = (ord.items || [])
-      .map((item, idx) => {
+    const items = Array.isArray(ord.items) ? ord.items : [];
+    const pageSize = 5;
+    const itemPages = [];
+    let itemOffset = 0;
+    while (itemOffset < items.length || itemPages.length === 0) {
+      itemPages.push(items.slice(itemOffset, itemOffset + pageSize));
+      itemOffset += pageSize;
+    }
+    const pageCount = itemPages.length;
+    const pagesHtml = itemPages.map((pageItems, pageIndex) => {
+      const rowsHtml = pageItems.map((item, itemIndex) => {
         const vCols = extractOrderItemVariantColumns(item);
+        const globalIndex = pageIndex * pageSize + itemIndex + 1;
         return `
           <tr>
-            <td class="mono">${idx + 1}</td>
+            <td class="mono">${globalIndex}</td>
             <td class="order-product-image-cell">${item.imageUrl ? `<img src="${escapeHtml(item.imageUrl)}" alt="${escapeHtml(item.productName || 'Product')}" />` : ''}</td>
-            <td>${escapeHtml(item.categoryName || '—')}</td>
-            <td>${escapeHtml(item.subcategoryName || '—')}</td>
-            <td><strong>${escapeHtml(item.productName)}</strong></td>
-            <td class="mono"><strong>${escapeHtml(item.skuCode)}</strong></td>
-            <td>${escapeHtml(vCols.model)}</td>
-            <td>${escapeHtml(vCols.size)}</td>
-            <td>${escapeHtml(vCols.colorVariant)}</td>
+            <td class="product-cell">
+              <strong>${escapeHtml(item.productName || '—')}</strong>
+              <div class="sku-code mono">SKU: ${escapeHtml(item.skuCode || '—')}</div>
+            </td>
+            <td>${escapeHtml(item.categoryName || '—')}<br/><span class="sub-category">${escapeHtml(item.subcategoryName || '—')}</span></td>
+            <td>${escapeHtml(vCols.model)}<br/>${escapeHtml(vCols.size)}<br/>${escapeHtml(vCols.colorVariant)}</td>
             <td class="mono" style="text-align:center;"><strong>${item.quantity}</strong></td>
             <td class="mono" style="text-align:right;">${formatCurrency(item.fpPrice)}</td>
             <td class="mono" style="text-align:right;">${formatCurrency(item.subtotal)}</td>
-            <td class="mono" style="text-align:right;">${item.gstPercentage}% (${formatCurrency(item.gstAmount)})</td>
+            <td class="mono" style="text-align:right;">${item.gstPercentage}%<br/>${formatCurrency(item.gstAmount)}</td>
             <td class="mono" style="text-align:right;"><strong>${formatCurrency(item.totalAmount)}</strong></td>
           </tr>
         `;
-      })
-      .join('');
+      }).join('');
+      const isFirstPage = pageIndex === 0;
+      const isLastPage = pageIndex === pageCount - 1;
+      return `
+        <section class="order-print-page${isLastPage ? ' final-page' : ''}">
+          <div class="header-banner">
+            <div class="company-info">
+              <img src="${escapeHtml(cs.logoUrl || '')}" alt="Cycle World" />
+              <div class="company-title">${escapeHtml(cs.companyName || 'Cycle World')}</div>
+              <div class="company-sub">${escapeHtml(cs.address || '')}${cs.city ? `, ${escapeHtml(cs.city)}` : ''}</div>
+              <div class="company-sub"><strong>GSTIN:</strong> ${escapeHtml(cs.gstNumber || '—')} | <strong>Phone:</strong> ${escapeHtml(cs.phone || '—')}</div>
+            </div>
+            <div class="order-badge-box">
+              <div class="order-doc-label">B2B Wholesale Order Punch / Confirmation</div>
+              <div class="order-num">Order No: ${escapeHtml(ord.orderNumber)}</div>
+              <div><strong>Order Date:</strong> ${formatDateTime(ord.createdAt)} | <strong>Status:</strong> ${escapeHtml(ord.status)}</div>
+              <div class="page-number">Page ${pageIndex + 1} of ${pageCount}</div>
+            </div>
+          </div>
+          ${
+            isFirstPage
+              ? `
+                <div class="parties-grid">
+                  <div class="party-box">
+                    <div class="party-box-title">Customer / Store Details</div>
+                    <div class="store-name">${escapeHtml(ord.storeName || '—')}</div>
+                    <div><strong>Customer ID:</strong> ${escapeHtml(ord.customerCode || '—')} | <strong>GSTIN:</strong> ${escapeHtml(ord.customerGst || '—')}</div>
+                    <div><strong>Address:</strong> ${escapeHtml(ord.billingAddress || '—')} | <strong>Contact:</strong> ${escapeHtml(ord.customerPhone || '—')}</div>
+                  </div>
+                  <div class="party-box">
+                    <div class="party-box-title">Order Summary</div>
+                    <div><strong>Products:</strong> ${ord.itemCount} SKUs (${ord.totalQuantity} units)</div>
+                    <div><strong>Order Number:</strong> <span class="mono">${escapeHtml(ord.orderNumber)}</span></div>
+                    ${ord.notes ? `<div><strong>Notes:</strong> ${escapeHtml(ord.notes)}</div>` : ''}
+                  </div>
+                </div>
+              `
+              : ''
+          }
+          <table>
+            <colgroup>
+              <col style="width:3%" /><col style="width:10%" /><col style="width:24%" />
+              <col style="width:11%" /><col style="width:13%" /><col style="width:5%" />
+              <col style="width:8%" /><col style="width:8%" /><col style="width:8%" /><col style="width:10%" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>#</th><th>Image</th><th>Product Name / SKU</th>
+                <th>Category</th><th>Model / Size / Variant</th><th>Qty</th>
+                <th>Unit Price</th><th>Subtotal</th><th>GST</th><th>Line Total</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml || `<tr><td colspan="10" class="empty-order">No product lines found for this order.</td></tr>`}</tbody>
+          </table>
+          ${
+            isLastPage
+              ? `
+                <div class="totals-wrap">
+                  <div class="terms">
+                    <strong>Terms &amp; Confirmation:</strong><br/>
+                    ${escapeHtml(cs.orderTerms || 'All wholesale orders are billed at FP Price + applicable GST.')}
+                  </div>
+                  <div class="totals-card">
+                    <div class="totals-row"><span>Subtotal:</span><strong class="mono">${formatCurrency(ord.subtotalAmount)}</strong></div>
+                    <div class="totals-row"><span>GST / Tax:</span><strong class="mono">+ ${formatCurrency(ord.gstAmount)}</strong></div>
+                    <div class="totals-grand"><span>Grand Total:</span><span class="mono">${formatCurrency(ord.totalAmount)}</span></div>
+                  </div>
+                </div>
+              `
+              : ''
+          }
+        </section>
+      `;
+    }).join('');
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -597,181 +729,122 @@
   <meta charset="UTF-8" />
   <title>Order Punch ${escapeHtml(ord.orderNumber)} - ${escapeHtml(ord.storeName)}</title>
   <style>
-    @page { size: A4 landscape; margin: 10mm; }
+    @page { size: A4 landscape; margin: 7mm; }
     * { box-sizing: border-box; }
     body {
       font-family: 'Segoe UI', Inter, Arial, sans-serif;
       color: #0f291e;
       margin: 0;
-      padding: 12px;
-      font-size: 11px;
+      padding: 0;
+      font-size: 9px;
       background: #ffffff;
     }
+    .order-print-page { page-break-after: always; break-after: page; }
+    .order-print-page.final-page { page-break-after: auto; break-after: auto; }
     .header-banner {
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
       border-bottom: 3px solid #16a34a;
-      padding-bottom: 10px;
-      margin-bottom: 12px;
+      padding-bottom: 5px;
+      margin-bottom: 6px;
     }
-    .company-title { font-size: 18px; font-weight: 800; color: #0f291e; margin: 0; }
-    .company-sub { font-size: 11px; color: #355243; margin-top: 2px; }
+    .company-info img { height: 24px; width: auto; display: block; margin-bottom: 2px; }
+    .company-title { font-size: 14px; font-weight: 800; color: #0f291e; }
+    .company-sub { font-size: 8px; color: #355243; margin-top: 1px; }
     .order-badge-box { text-align: right; }
-    .order-doc-label { font-size: 11px; font-weight: 800; color: #16a34a; text-transform: uppercase; letter-spacing: 0.6px; }
-    .order-num { font-size: 18px; font-weight: 800; font-family: monospace; margin: 2px 0; }
+    .order-doc-label { font-size: 9px; font-weight: 800; color: #16a34a; text-transform: uppercase; letter-spacing: 0.4px; }
+    .order-num { font-size: 14px; font-weight: 800; font-family: monospace; margin: 2px 0; }
+    .page-number { font-size: 8px; color: #64748b; margin-top: 2px; }
     .parties-grid {
       display: grid;
       grid-template-columns: 1.4fr 1fr;
-      gap: 12px;
-      margin-bottom: 12px;
+      gap: 8px;
+      margin-bottom: 6px;
     }
     .party-box {
       border: 1px solid #bbf7d0;
       background: #f4fbf7;
       border-radius: 6px;
-      padding: 8px 12px;
+      padding: 5px 8px;
+      line-height: 1.2;
     }
     .party-box-title {
-      font-size: 10px;
+      font-size: 8px;
       font-weight: 800;
       text-transform: uppercase;
       color: #15803d;
-      margin-bottom: 4px;
+      margin-bottom: 2px;
     }
+    .store-name { font-size: 10px; font-weight: 800; }
     table {
       width: 100%;
       border-collapse: collapse;
-      margin-bottom: 12px;
+      table-layout: fixed;
+      margin-bottom: 5px;
     }
     th {
       background: #0f291e;
       color: #ffffff;
-      font-size: 10px;
+      font-size: 8px;
       font-weight: 700;
       text-align: left;
-      padding: 6px 5px;
+      padding: 4px 3px;
       border: 1px solid #0f291e;
     }
     td {
-      padding: 5px 5px;
+      padding: 3px;
       border: 1px solid #cbd5e1;
-      font-size: 10.5px;
+      font-size: 8px;
       vertical-align: top;
+      overflow-wrap: anywhere;
     }
-    .order-product-image-cell { width: 42px; }
-    .order-product-image-cell img { display: block; width: 34px; height: 34px; object-fit: contain; }
+    .order-product-image-cell { text-align: center; vertical-align: middle; }
+    .order-product-image-cell img { display: block; width: 96px; height: 96px; object-fit: contain; margin: 0 auto; }
+    .product-cell strong { font-size: 9px; overflow-wrap: anywhere; }
+    .sku-code { font-size: 8px; font-weight: 700; color: #334155; margin-top: 3px; }
+    .sub-category { color: #64748b; font-size: 7px; }
+    .empty-order { text-align: center; padding: 14px; }
     tr:nth-child(even) td { background: #f8fafc; }
     .mono { font-family: Consolas, monospace; }
     .totals-wrap {
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      margin-top: 8px;
+      gap: 8px;
+      margin-top: 5px;
     }
+    .terms { font-size: 8px; color: #475569; max-width: 55%; }
     .totals-card {
-      width: 290px;
-      border: 2px solid #16a34a;
+      width: 250px;
+      border: 1px solid #16a34a;
       background: #f4fbf7;
       border-radius: 6px;
-      padding: 10px 12px;
+      padding: 5px 8px;
     }
     .totals-row {
       display: flex;
       justify-content: space-between;
-      margin-bottom: 5px;
-      font-size: 11.5px;
+      margin-bottom: 3px;
+      font-size: 9px;
     }
     .totals-grand {
       display: flex;
       justify-content: space-between;
       border-top: 2px solid #0f291e;
-      padding-top: 6px;
-      margin-top: 6px;
-      font-size: 13.5px;
+      padding-top: 4px;
+      margin-top: 4px;
+      font-size: 11px;
       font-weight: 800;
       color: #0f291e;
     }
+    @media print {
+      thead { display: table-header-group; }
+      tr, .party-box, .totals-wrap { page-break-inside: avoid; break-inside: avoid; }
+    }
   </style>
 </head>
-<body>
-  <div class="header-banner">
-    <div>
-      <img src="${cs.logoUrl}" alt="Cycle World" style="height:40px;width:auto;margin-bottom:4px;" />
-      <h1 class="company-title">${escapeHtml(cs.companyName)}</h1>
-      <div class="company-sub">${escapeHtml(cs.address)}${cs.city ? ', ' + escapeHtml(cs.city) : ''}</div>
-      <div class="company-sub mono"><strong>GSTIN:</strong> ${escapeHtml(cs.gstNumber)} | <strong>Phone:</strong> ${escapeHtml(cs.phone)}</div>
-    </div>
-    <div class="order-badge-box">
-      <div class="order-doc-label">B2B Wholesale Order Punch / Confirmation</div>
-      <div class="order-num">Order No: ${escapeHtml(ord.orderNumber)}</div>
-      <div><strong>Order Date:</strong> ${formatDateTime(ord.createdAt)}</div>
-      <div><strong>Order Status:</strong> ${escapeHtml(ord.status)}</div>
-    </div>
-  </div>
-
-  <div class="parties-grid">
-    <div class="party-box">
-      <div class="party-box-title">Customer / Store Details</div>
-      <div style="font-size:13px;font-weight:800;">${escapeHtml(ord.storeName)}</div>
-      <div class="mono" style="margin:2px 0;"><strong>Customer ID:</strong> ${escapeHtml(ord.customerCode)} &nbsp;|&nbsp; <strong>GSTIN:</strong> ${escapeHtml(ord.customerGst || '—')}</div>
-      <div><strong>Address:</strong> ${escapeHtml(ord.billingAddress)}</div>
-      <div><strong>Contact:</strong> ${escapeHtml(ord.customerPhone || '—')}</div>
-    </div>
-    <div class="party-box">
-      <div class="party-box-title">Order Summary</div>
-      <div><strong>Order Number:</strong> <span class="mono">${escapeHtml(ord.orderNumber)}</span></div>
-      <div><strong>Total Products:</strong> ${ord.itemCount} SKUs (${ord.totalQuantity} units ordered)</div>
-      <div><strong>Order Status:</strong> ${escapeHtml(ord.status)}</div>
-      ${ord.notes ? `<div style="margin-top:4px;"><strong>Notes:</strong> ${escapeHtml(ord.notes)}</div>` : ''}
-    </div>
-  </div>
-
-  <table>
-    <thead>
-      <tr>
-        <th>#</th>
-        <th>Image</th>
-        <th>Category</th>
-        <th>Sub-Category</th>
-        <th>Product Name</th>
-        <th>SKU Code</th>
-        <th>Model</th>
-        <th>Size</th>
-        <th>Color / Variant</th>
-        <th style="text-align:center;">Qty</th>
-        <th style="text-align:right;">Unit Price</th>
-        <th style="text-align:right;">Total Amount</th>
-        <th style="text-align:right;">GST / Tax</th>
-        <th style="text-align:right;">Grand Total</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${rowsHtml}
-    </tbody>
-  </table>
-
-  <div class="totals-wrap">
-    <div style="font-size:10px;color:#475569;max-width:460px;">
-      <strong>Terms &amp; Confirmation:</strong><br/>
-      ${escapeHtml(cs.orderTerms || 'All wholesale orders are billed at FP Price + applicable GST.')}
-    </div>
-    <div class="totals-card">
-      <div class="totals-row">
-        <span>Total Amount (Subtotal):</span>
-        <strong class="mono">${formatCurrency(ord.subtotalAmount)}</strong>
-      </div>
-      <div class="totals-row">
-        <span>GST / Tax Details:</span>
-        <strong class="mono">+ ${formatCurrency(ord.gstAmount)}</strong>
-      </div>
-      <div class="totals-grand">
-        <span>Grand Total:</span>
-        <span class="mono">${formatCurrency(ord.totalAmount)}</span>
-      </div>
-    </div>
-  </div>
-</body>
+<body>${pagesHtml}</body>
 </html>`;
   }
 
@@ -5289,44 +5362,39 @@
                       <tr>
                         <th>#</th>
                         <th>Image</th>
-                        <th>Product Category</th>
-                        <th>Product Sub-Category</th>
-                        <th>Product Name</th>
-                        <th>Product Code / SKU</th>
-                        <th>Model</th>
-                        <th>Size</th>
-                        <th>Color / Variant</th>
-                        <th>Quantity Ordered</th>
+                        <th>Product Name / SKU</th>
+                        <th>Category</th>
+                        <th>Model / Size / Variant</th>
+                        <th>Qty</th>
                         <th>Unit Price</th>
-                        <th>Total Amount</th>
-                        <th>GST / Tax Details</th>
-                        <th>Grand Total</th>
+                        <th>Subtotal</th>
+                        <th>GST</th>
+                        <th>Line Total</th>
                       </tr>
                     </thead>
                     <tbody>
-                      ${ord.items
+                      ${ord.items.length === 0
+                        ? '<tr><td colspan="10" style="text-align:center;padding:1.5rem;color:var(--text-muted);">No product lines are available for this order.</td></tr>'
+                        : ord.items
                         .map((item, idx) => {
                           const vCols = extractOrderItemVariantColumns(item);
                           return `
                             <tr>
                               <td class="mono">${idx + 1}</td>
-                              <td style="width:48px;">
-                                <img src="${escapeHtml(item.imageUrl || '')}" alt="${escapeHtml(item.productName || 'Product')}" style="display:block;width:40px;height:40px;object-fit:contain;border:1px solid var(--border-color);border-radius:4px;" />
+                              <td style="width:146px;">
+                                <img src="${escapeHtml(item.imageUrl || '')}" alt="${escapeHtml(item.productName || 'Product')}" style="display:block;width:136px;height:136px;object-fit:contain;border:1px solid var(--border-color);border-radius:5px;background:#fff;" />
                               </td>
-                              <td style="font-size:0.78rem;font-weight:700;">${escapeHtml(item.categoryName || '—')}</td>
-                              <td style="font-size:0.78rem;">${escapeHtml(item.subcategoryName || '—')}</td>
                               <td>
-                                <div style="font-weight:700;">${escapeHtml(item.productName)}</div>
+                                <div style="font-weight:800;min-width:170px;white-space:normal;overflow-wrap:anywhere;">${escapeHtml(item.productName || '—')}</div>
+                                <div class="mono" style="font-size:0.76rem;font-weight:700;color:var(--text-muted);margin-top:0.2rem;">SKU: ${escapeHtml(item.skuCode || '—')}</div>
                                 ${renderVariantBadges(item, true)}
                               </td>
-                              <td class="mono" style="font-weight:700;">${escapeHtml(item.skuCode)}</td>
-                              <td style="font-size:0.78rem;">${escapeHtml(vCols.model)}</td>
-                              <td style="font-size:0.78rem;">${escapeHtml(vCols.size)}</td>
-                              <td style="font-size:0.78rem;">${escapeHtml(vCols.colorVariant)}</td>
+                              <td style="font-size:0.78rem;font-weight:700;">${escapeHtml(item.categoryName || '—')}<br/>${escapeHtml(item.subcategoryName || '—')}</td>
+                              <td style="font-size:0.78rem;min-width:130px;">${escapeHtml(vCols.model)}<br/>${escapeHtml(vCols.size)}<br/>${escapeHtml(vCols.colorVariant)}</td>
                               <td class="mono" style="font-weight:800;">${item.quantity}</td>
                               <td class="mono">${formatCurrency(item.fpPrice)}</td>
                               <td class="mono">${formatCurrency(item.subtotal)}</td>
-                              <td class="mono" style="font-size:0.77rem;">${item.gstPercentage}% (+${formatCurrency(item.gstAmount)})</td>
+                              <td class="mono" style="font-size:0.77rem;">${item.gstPercentage}%<br/>${formatCurrency(item.gstAmount)}</td>
                               <td class="mono" style="font-weight:800;color:var(--primary-hover);">${formatCurrency(item.totalAmount)}</td>
                             </tr>
                           `;
@@ -5490,8 +5558,12 @@
       if (type === 'cat') {
         state.adminProductCatFilter = val;
         state.adminProductSubFilter = 'ALL';
+        state.adminProductSearch = '';
       }
-      if (type === 'sub') state.adminProductSubFilter = val;
+      if (type === 'sub') {
+        state.adminProductSubFilter = val;
+        state.adminProductSearch = '';
+      }
       if (type === 'status') state.adminProductStatusFilter = val;
       renderApp();
     },
@@ -6870,6 +6942,7 @@
 
     selectCustomerCategory(catId, subId) {
       state.customerGroupFilters = {};
+      state.customerSearch = '';
       if (catId === 'ALL') {
         state.expandedCustomerCategoryId = null;
         state.customerCategoryId = 'ALL';
@@ -6884,6 +6957,7 @@
 
     toggleCustomerCategoryExpand(catId) {
       state.customerGroupFilters = {};
+      state.customerSearch = '';
       if (state.expandedCustomerCategoryId === catId) {
         state.expandedCustomerCategoryId = null;
         if (state.customerCategoryId === catId) {
@@ -6899,6 +6973,7 @@
 
     selectCustomerSubcategory(catId, subId) {
       state.customerGroupFilters = {};
+      state.customerSearch = '';
       state.expandedCustomerCategoryId = catId;
       state.customerCategoryId = catId;
       state.customerSubcategoryId = subId;
