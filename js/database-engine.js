@@ -1581,7 +1581,7 @@
       saveDatabase();
     },
 
-    saveCategory({ id, name, code, description, status }) {
+    saveCategory({ id, name, code, description, status, deferSave = false }) {
       const session = requireSuperAdmin();
       const cleanName = String(name || '').trim();
       if (!cleanName) {
@@ -1627,7 +1627,7 @@
           newValue: `${existing.name} [${existing.status}]`,
           description: `Updated category "${existing.name}".`
         });
-        saveDatabase();
+        if (!deferSave) saveDatabase();
         return existing;
       } else {
         const newCat = {
@@ -1650,12 +1650,21 @@
           newValue: `${newCat.name}`,
           description: `Created new product category "${newCat.name}".`
         });
-        saveDatabase();
+        if (!deferSave) saveDatabase();
         return newCat;
       }
     },
 
-    saveSubcategory({ id, categoryId, name, code, description, status, seedDefaultGroups }) {
+    saveSubcategory({
+      id,
+      categoryId,
+      name,
+      code,
+      description,
+      status,
+      seedDefaultGroups,
+      deferSave = false
+    }) {
       const session = requireSuperAdmin();
       const cleanName = String(name || '').trim();
       if (!categoryId || !cleanName) {
@@ -1710,7 +1719,7 @@
           newValue: `${existing.name} [${existing.status}]`,
           description: `Updated subcategory "${existing.name}" under "${parentCat.name}".`
         });
-        saveDatabase();
+        if (!deferSave) saveDatabase();
         return existing;
       } else {
         const newSub = {
@@ -1759,7 +1768,7 @@
           newValue: `${newSub.name}`,
           description: `Created new subcategory "${newSub.name}" under "${parentCat.name}".`
         });
-        saveDatabase();
+        if (!deferSave) saveDatabase();
         return newSub;
       }
     },
@@ -2047,7 +2056,9 @@
         imageUrl,
         iconType,
         status,
-        allowUpdateDuplicate
+        allowUpdateDuplicate,
+        deferSave = false,
+        skipDuplicateCheck = false
       } = payload;
 
       const cleanName = String(name || '').trim();
@@ -2057,12 +2068,14 @@
       }
 
       // Duplicate product detection (Rules 1, 2, 3 & 4)
-      const dupProd = this.checkDuplicateProduct({
-        name: cleanName,
-        categoryId,
-        subcategoryId,
-        excludeProductId: id || null
-      });
+      const dupProd = skipDuplicateCheck
+        ? null
+        : this.checkDuplicateProduct({
+            name: cleanName,
+            categoryId,
+            subcategoryId,
+            excludeProductId: id || null
+          });
 
       if (dupProd && !id) {
         if (!allowUpdateDuplicate) {
@@ -2371,7 +2384,7 @@
           gstRow.updatedAt = now;
         }
 
-        saveDatabase();
+        if (!deferSave) saveDatabase();
         return getJoinedProduct(prod);
       } else {
         const suffix = Date.now() + '-' + Math.random().toString(36).slice(2, 5);
@@ -2456,7 +2469,7 @@
           description: `Created new product "${cleanName}" with manually assigned SKU ${cleanSku}.`
         });
 
-        saveDatabase();
+        if (!deferSave) saveDatabase();
         return getJoinedProduct(newProd);
       }
     },
@@ -2579,6 +2592,35 @@
       const newProductsToAdd = [];
       const skippedDuplicates = [];
       const failedRecords = [];
+      const categoriesById = new Map(
+        dbState.categories.map((category) => [category.id, category.name.toLowerCase().trim()])
+      );
+      const subcategoriesById = new Map(
+        dbState.subcategories.map((subcategory) => [
+          subcategory.id,
+          subcategory.name.toLowerCase().trim()
+        ])
+      );
+      const productsByNameCategorySubcategory = new Map();
+      const productsBySku = new Map();
+      const productsByName = new Map();
+
+      dbState.products.forEach((product) => {
+        const normName = product.name.toLowerCase().trim();
+        const normCategory = categoriesById.get(product.categoryId);
+        const normSubcategory = subcategoriesById.get(product.subcategoryId);
+        if (normCategory && normSubcategory) {
+          const key = JSON.stringify([normName, normCategory, normSubcategory]);
+          if (!productsByNameCategorySubcategory.has(key)) {
+            productsByNameCategorySubcategory.set(key, product);
+          }
+        }
+        if (product.skuCode) {
+          const sku = product.skuCode.toLowerCase();
+          if (!productsBySku.has(sku)) productsBySku.set(sku, product);
+        }
+        if (!productsByName.has(normName)) productsByName.set(normName, product);
+      });
 
       rows.forEach((rawRow, idx) => {
         const rowNumber = rawRow._rowNumber || idx + 2;
@@ -2754,27 +2796,17 @@
         const normCat = categoryName.toLowerCase().trim();
         const normSub = subcategoryName.toLowerCase().trim();
 
-        let existingProd = dbState.products.find((p) => {
-          if (p.name.toLowerCase().trim() !== normName) return false;
-          const cat = dbState.categories.find((c) => c.id === p.categoryId);
-          if (!cat || cat.name.toLowerCase().trim() !== normCat) return false;
-          const sub = dbState.subcategories.find((s) => s.id === p.subcategoryId);
-          if (!sub || sub.name.toLowerCase().trim() !== normSub) return false;
-          return true;
-        });
+        const exactKey = JSON.stringify([normName, normCat, normSub]);
+        let existingProd = productsByNameCategorySubcategory.get(exactKey);
 
         // Fallback match by SKU code if supplied in file
         if (!existingProd && skuCode) {
-          existingProd = dbState.products.find(
-            (p) => p.skuCode && p.skuCode.toLowerCase() === skuCode.toLowerCase()
-          );
+          existingProd = productsBySku.get(skuCode.toLowerCase());
         }
 
         // Fallback match by product name alone across categories
         if (!existingProd) {
-          existingProd = dbState.products.find(
-            (p) => p.name.toLowerCase().trim() === normName
-          );
+          existingProd = productsByName.get(normName);
         }
 
         if (existingProd) {
@@ -2868,106 +2900,120 @@
       let updatedCount = 0;
       let createdCount = 0;
 
-      (validationResult.existingUpdates || []).forEach((upd) => {
-        const prod = dbState.products.find((p) => p.id === upd.productId);
-        if (!prod) return;
+      try {
+        (validationResult.existingUpdates || []).forEach((upd) => {
+          const prod = dbState.products.find((p) => p.id === upd.productId);
+          if (!prod) return;
 
-        let catId = prod.categoryId;
-        let subId = prod.subcategoryId;
-        if (upd.categoryName) {
-          let foundCat = dbState.categories.find(
-            (c) => c.name.toLowerCase().trim() === upd.categoryName.toLowerCase().trim()
-          );
-          if (foundCat) {
-            catId = foundCat.id;
-            if (upd.subcategoryName) {
-              let foundSub = dbState.subcategories.find(
-                (s) =>
-                  s.categoryId === foundCat.id &&
-                  s.name.toLowerCase().trim() === upd.subcategoryName.toLowerCase().trim()
-              );
-              if (foundSub) {
-                subId = foundSub.id;
+          let catId = prod.categoryId;
+          let subId = prod.subcategoryId;
+          if (upd.categoryName) {
+            let foundCat = dbState.categories.find(
+              (c) => c.name.toLowerCase().trim() === upd.categoryName.toLowerCase().trim()
+            );
+            if (foundCat) {
+              catId = foundCat.id;
+              if (upd.subcategoryName) {
+                let foundSub = dbState.subcategories.find(
+                  (s) =>
+                    s.categoryId === foundCat.id &&
+                    s.name.toLowerCase().trim() === upd.subcategoryName.toLowerCase().trim()
+                );
+                if (foundSub) {
+                  subId = foundSub.id;
+                }
               }
             }
           }
-        }
-
-        this.saveProduct({
-          id: prod.id,
-          skuCode: prod.skuCode,
-          name: upd.newName,
-          categoryId: catId,
-          subcategoryId: subId,
-          mrp: upd.newMrp,
-          fpPrice: upd.newFpPrice,
-          stock: upd.newStock,
-          gstPercentage: upd.newGst,
-          hsnCode: upd.hsnCode,
-          packSize: upd.packSize,
-          specifications: upd.specifications,
-          imageUrl: upd.imageUrl,
-          status: upd.productStatus,
-          allowUpdateDuplicate: true
-        });
-        updatedCount++;
-      });
-
-      if (allowCreateNew && Array.isArray(validationResult.newProductsToAdd || validationResult.newSkusDetected)) {
-        const list = validationResult.newProductsToAdd || validationResult.newSkusDetected;
-        list.forEach((nw) => {
-          let cat = dbState.categories.find(
-            (c) => c.name.toLowerCase().trim() === nw.categoryName.toLowerCase().trim()
-          );
-          if (!cat) {
-            cat = this.saveCategory({
-              name: nw.categoryName,
-              status: 'Active'
-            });
-          }
-          let sub = dbState.subcategories.find(
-            (s) =>
-              s.categoryId === cat.id &&
-              s.name.toLowerCase().trim() === nw.subcategoryName.toLowerCase().trim()
-          );
-          if (!sub) {
-            sub = this.saveSubcategory({
-              categoryId: cat.id,
-              name: nw.subcategoryName,
-              status: 'Active'
-            });
-          }
 
           this.saveProduct({
-            skuCode: nw.skuCode,
-            name: nw.productName,
-            categoryId: cat.id,
-            subcategoryId: sub.id,
-            mrp: nw.mrp || 0,
-            fpPrice: nw.fpPrice || 0,
-            stock: nw.stock,
-            gstPercentage: nw.gstPercentage,
-            hsnCode: nw.hsnCode,
-            packSize: nw.packSize,
-            specifications: nw.specifications,
-            imageUrl: nw.imageUrl || undefined,
-            status: nw.productStatus,
-            allowUpdateDuplicate: true
+            id: prod.id,
+            skuCode: prod.skuCode,
+            name: upd.newName,
+            categoryId: catId,
+            subcategoryId: subId,
+            mrp: upd.newMrp,
+            fpPrice: upd.newFpPrice,
+            stock: upd.newStock,
+            gstPercentage: upd.newGst,
+            hsnCode: upd.hsnCode,
+            packSize: upd.packSize,
+            specifications: upd.specifications,
+            imageUrl: upd.imageUrl,
+            status: upd.productStatus,
+            allowUpdateDuplicate: true,
+            deferSave: true,
+            skipDuplicateCheck: true
           });
-          createdCount++;
+          updatedCount++;
         });
-      }
 
-      recordAuditLog({
-        session,
-        actionType: 'BULK_FILE_IMPORT',
-        entityType: 'PRODUCT_MASTER',
-        entityId: 'BULK_IMPORT',
-        fieldChanged: 'bulk_sync',
-        previousValue: `${validationResult.totalRowsFound} rows parsed`,
-        newValue: `${updatedCount} updated, ${createdCount} created, ${(validationResult.skippedDuplicates || []).length} skipped`,
-        description: `Completed product Excel import: ${updatedCount} products updated, ${createdCount} new products created, ${(validationResult.skippedDuplicates || []).length} skipped duplicates.`
-      });
+        if (
+          allowCreateNew &&
+          Array.isArray(validationResult.newProductsToAdd || validationResult.newSkusDetected)
+        ) {
+          const list = validationResult.newProductsToAdd || validationResult.newSkusDetected;
+          list.forEach((nw) => {
+            let cat = dbState.categories.find(
+              (c) => c.name.toLowerCase().trim() === nw.categoryName.toLowerCase().trim()
+            );
+            if (!cat) {
+              cat = this.saveCategory({
+                name: nw.categoryName,
+                status: 'Active',
+                deferSave: true
+              });
+            }
+            let sub = dbState.subcategories.find(
+              (s) =>
+                s.categoryId === cat.id &&
+                s.name.toLowerCase().trim() === nw.subcategoryName.toLowerCase().trim()
+            );
+            if (!sub) {
+              sub = this.saveSubcategory({
+                categoryId: cat.id,
+                name: nw.subcategoryName,
+                status: 'Active',
+                deferSave: true
+              });
+            }
+
+            this.saveProduct({
+              skuCode: nw.skuCode,
+              name: nw.productName,
+              categoryId: cat.id,
+              subcategoryId: sub.id,
+              mrp: nw.mrp || 0,
+              fpPrice: nw.fpPrice || 0,
+              stock: nw.stock,
+              gstPercentage: nw.gstPercentage,
+              hsnCode: nw.hsnCode,
+              packSize: nw.packSize,
+              specifications: nw.specifications,
+              imageUrl: nw.imageUrl || undefined,
+              status: nw.productStatus,
+              allowUpdateDuplicate: true,
+              deferSave: true,
+              skipDuplicateCheck: true
+            });
+            createdCount++;
+          });
+        }
+
+        recordAuditLog({
+          session,
+          actionType: 'BULK_FILE_IMPORT',
+          entityType: 'PRODUCT_MASTER',
+          entityId: 'BULK_IMPORT',
+          fieldChanged: 'bulk_sync',
+          previousValue: `${validationResult.totalRowsFound} rows parsed`,
+          newValue: `${updatedCount} updated, ${createdCount} created, ${(validationResult.skippedDuplicates || []).length} skipped`,
+          description: `Completed product Excel import: ${updatedCount} products updated, ${createdCount} new products created, ${(validationResult.skippedDuplicates || []).length} skipped duplicates.`
+        });
+      } catch (err) {
+        saveDatabase();
+        throw err;
+      }
 
       saveDatabase(true, true);
       return {
